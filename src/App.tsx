@@ -14,6 +14,7 @@ import {
   createTicketTI,
   fetchAdminPinFromSupabase,
   fetchFormSchemaFromSupabase,
+  fetchNotificationEmailsFromSupabase,
   fetchTicketsTI,
   getCachedFormSchema,
   subscribeToTicketsTI,
@@ -121,6 +122,7 @@ export const App: React.FC = () => {
       const [schemaRes] = await Promise.all([
         fetchFormSchemaFromSupabase(),
         fetchAdminPinFromSupabase(),
+        fetchNotificationEmailsFromSupabase(),
       ]);
       if (schemaRes?.schema) {
         setFormSchema(schemaRes.schema);

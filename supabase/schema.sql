@@ -50,7 +50,7 @@ ALTER TABLE public.tickets_ti
 ALTER TABLE public.tickets_ti DROP CONSTRAINT IF EXISTS tickets_ti_categoria_check;
 ALTER TABLE public.tickets_ti DROP CONSTRAINT IF EXISTS tickets_ti_asignado_a_check;
 
--- 3. Tabla de Configuración Global (app_config) para PIN ('admin_pin') y Editor Dinámico ('form_schema')
+-- 3. Tabla de Configuración Global (app_config) para PIN ('admin_pin'), Editor Dinámico ('form_schema') y Correos ('notification_emails')
 CREATE TABLE IF NOT EXISTS public.app_config (
   key TEXT PRIMARY KEY,
   value JSONB NOT NULL,
@@ -60,6 +60,14 @@ CREATE TABLE IF NOT EXISTS public.app_config (
 -- Insertar PIN inicial si no existe aún
 INSERT INTO public.app_config (key, value)
 VALUES ('admin_pin', '{"pin": "1234"}'::jsonb)
+ON CONFLICT (key) DO NOTHING;
+
+-- Insertar lista inicial de destinatarios de correo BI/TI si no existe aún
+INSERT INTO public.app_config (key, value)
+VALUES (
+  'notification_emails',
+  '["luis.lugo@grupoferco.com", "plinio.becerra@grupoferco.com", "leonardo.semprun@grupoferco.com", "juan.pgb@grupoferco.com"]'::jsonb
+)
 ON CONFLICT (key) DO NOTHING;
 
 -- 4. Trigger automático para actualizar updated_at en tickets_ti

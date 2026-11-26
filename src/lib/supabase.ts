@@ -2,13 +2,14 @@ import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import {
   DEFAULT_ASIGNADO,
   DEFAULT_FORM_SCHEMA,
+  formatOdooCategory,
   FormSchemaConfig,
   normalizeAsignadoA,
   NuevoTicketInput,
   PublicTicketTI,
   TicketTI,
 } from '../types/tickets';
-import { sendTelegramTicketNotification } from './notifications';
+import { sendEmailTicketNotification } from './notifications';
 
 const rawUrl = import.meta.env.VITE_SUPABASE_URL as string | undefined;
 const rawKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
@@ -28,7 +29,15 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured
 const LOCAL_STORAGE_KEY = 'ferco_tickets_ti_v2';
 const LOCAL_PIN_STORAGE_KEY = 'ferco_admin_custom_pin';
 const LOCAL_FORM_SCHEMA_KEY = 'ferco_form_schema_v1';
+const LOCAL_NOTIFICATION_EMAILS_KEY = 'ferco_notification_emails_v1';
 const BROADCAST_CHANNEL_NAME = 'ferco_tickets_ti_realtime_sync';
+
+export const DEFAULT_NOTIFICATION_EMAILS: string[] = [
+  'luis.lugo@grupoferco.com',
+  'plinio.becerra@grupoferco.com',
+  'leonardo.semprun@grupoferco.com',
+  'juan.pgb@grupoferco.com',
+];
 
 const horasAtras = (horas: number): string =>
   new Date(Date.now() - horas * 60 * 60 * 1000).toISOString();
@@ -188,6 +197,33 @@ function normalizeSingleTicket(raw: Partial<TicketTI> | null | undefined): Ticke
   const urg = (Number(t.urgencia) >= 1 && Number(t.urgencia) <= 3 ? Number(t.urgencia) : 1) as 1 | 2 | 3;
   const score = Number(t.score_prioridad) > 0 ? Number(t.score_prioridad) : imp * urg;
 
+  let rawTitulo =
+    typeof t.titulo === 'string' && t.titulo.trim()
+      ? t.titulo.trim()
+      : 'Requerimiento sin asunto';
+  let rawCategoria =
+    typeof t.categoria === 'string' && t.categoria.trim()
+      ? t.categoria.trim()
+      : 'Soporte General';
+
+  // Detectar si el título lleva prefijo de módulo Odoo por fallback de restricción SQL antigua
+  let detectedOdooFromPrefix = false;
+  const prefixMatch = rawTitulo.match(/^\[(Odoo\s*-\s*[^\]]+)\]\s*(.+)$/i);
+  if (prefixMatch) {
+    rawCategoria = prefixMatch[1].trim();
+    rawTitulo = prefixMatch[2].trim();
+    detectedOdooFromPrefix = true;
+  }
+
+  const isOdooConsultation =
+    t.tipo_solicitud === 'Consultas sobre Odoo' ||
+    detectedOdooFromPrefix ||
+    rawCategoria.toLowerCase().startsWith('odoo -');
+
+  if (isOdooConsultation && !rawCategoria.toLowerCase().startsWith('odoo')) {
+    rawCategoria = formatOdooCategory(rawCategoria);
+  }
+
   return {
     id: typeof t.id === 'string' && t.id ? t.id : `ticket-${t.codigo_ticket || Date.now()}`,
     codigo_ticket: Number(t.codigo_ticket) || 0,
@@ -201,10 +237,9 @@ function normalizeSingleTicket(raw: Partial<TicketTI> | null | undefined): Ticke
         : typeof t.created_at === 'string' && t.created_at
         ? t.created_at
         : new Date().toISOString(),
-    tipo_solicitud:
-      t.tipo_solicitud === 'Consultas sobre Odoo'
-        ? 'Consultas sobre Odoo'
-        : 'Soporte Técnico / TI',
+    tipo_solicitud: isOdooConsultation
+      ? 'Consultas sobre Odoo'
+      : 'Soporte Técnico / TI',
     solicitante_nombre:
       typeof t.solicitante_nombre === 'string' && t.solicitante_nombre.trim()
         ? t.solicitante_nombre.trim()
@@ -213,14 +248,8 @@ function normalizeSingleTicket(raw: Partial<TicketTI> | null | undefined): Ticke
       typeof t.departamento_tienda === 'string' && t.departamento_tienda.trim()
         ? t.departamento_tienda.trim()
         : 'ADMINISTRACIÓN',
-    categoria:
-      typeof t.categoria === 'string' && t.categoria.trim()
-        ? t.categoria.trim()
-        : 'Soporte General',
-    titulo:
-      typeof t.titulo === 'string' && t.titulo.trim()
-        ? t.titulo.trim()
-        : 'Requerimiento sin asunto',
+    categoria: rawCategoria,
+    titulo: rawTitulo,
     descripcion: typeof t.descripcion === 'string' ? t.descripcion : '',
     impacto: imp,
     urgencia: urg,
@@ -578,6 +607,165 @@ export async function upsertFormSchemaInSupabase(
 }
 
 // ============================================================================
+// 2.5 DESTINATARIOS DE NOTIFICACIONES POR CORREO (app_config -> key: 'notification_emails')
+// ============================================================================
+
+function normalizeNotificationEmails(raw: unknown): string[] | null {
+  let candidateList: unknown[] | null = null;
+  if (Array.isArray(raw)) {
+    candidateList = raw;
+  } else if (
+    raw &&
+    typeof raw === 'object' &&
+    Array.isArray((raw as { emails?: unknown[] }).emails)
+  ) {
+    candidateList = (raw as { emails: unknown[] }).emails;
+  }
+
+  if (!candidateList) return null;
+
+  const cleaned = Array.from(
+    new Set(
+      candidateList
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.trim().toLowerCase())
+        .filter((item) => item.length > 3 && item.includes('@'))
+    )
+  );
+
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+export function getCachedNotificationEmails(): string[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_NOTIFICATION_EMAILS_KEY);
+    if (raw) {
+      const parsed = normalizeNotificationEmails(JSON.parse(raw));
+      if (parsed) return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return [...DEFAULT_NOTIFICATION_EMAILS];
+}
+
+export async function fetchNotificationEmailsFromSupabase(): Promise<{
+  emails: string[];
+  mode: 'supabase' | 'local';
+}> {
+  if (supabase) {
+    try {
+      const { data, error } = await supabase
+        .from('app_config')
+        .select('value')
+        .eq('key', 'notification_emails')
+        .maybeSingle();
+
+      if (!error && data?.value !== undefined && data?.value !== null) {
+        const parsed = normalizeNotificationEmails(data.value);
+        const resolved = parsed || [...DEFAULT_NOTIFICATION_EMAILS];
+        try {
+          localStorage.setItem(
+            LOCAL_NOTIFICATION_EMAILS_KEY,
+            JSON.stringify(resolved)
+          );
+        } catch {
+          // ignore
+        }
+        return { emails: resolved, mode: 'supabase' };
+      }
+
+      if (!error && !data) {
+        const initialEmails = [...DEFAULT_NOTIFICATION_EMAILS];
+        await supabase.from('app_config').upsert(
+          {
+            key: 'notification_emails',
+            value: initialEmails,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'key' }
+        );
+        try {
+          localStorage.setItem(
+            LOCAL_NOTIFICATION_EMAILS_KEY,
+            JSON.stringify(initialEmails)
+          );
+        } catch {
+          // ignore
+        }
+        return { emails: initialEmails, mode: 'supabase' };
+      }
+
+      if (error) {
+        console.warn(
+          'No se pudo leer notification_emails desde Supabase, usando lista por defecto:',
+          error.message
+        );
+        return { emails: [...DEFAULT_NOTIFICATION_EMAILS], mode: 'local' };
+      }
+    } catch (err) {
+      console.warn(
+        'Excepción leyendo notification_emails desde Supabase, usando lista por defecto:',
+        err
+      );
+      return { emails: [...DEFAULT_NOTIFICATION_EMAILS], mode: 'local' };
+    }
+  }
+
+  return { emails: getCachedNotificationEmails(), mode: 'local' };
+}
+
+export async function upsertNotificationEmailsInSupabase(
+  emails: string[]
+): Promise<{
+  ok: boolean;
+  emails: string[];
+  mode: 'supabase' | 'local';
+  error?: string;
+}> {
+  const normalized =
+    normalizeNotificationEmails(emails) || [...DEFAULT_NOTIFICATION_EMAILS];
+
+  try {
+    localStorage.setItem(
+      LOCAL_NOTIFICATION_EMAILS_KEY,
+      JSON.stringify(normalized)
+    );
+  } catch {
+    // ignore
+  }
+
+  if (typeof BroadcastChannel !== 'undefined') {
+    const bc = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+    bc.postMessage({ type: 'NOTIFICATION_EMAILS_UPDATED', payload: normalized });
+    bc.close();
+  }
+
+  if (supabase) {
+    const { error } = await supabase.from('app_config').upsert(
+      {
+        key: 'notification_emails',
+        value: normalized,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' }
+    );
+
+    if (!error) {
+      return { ok: true, emails: normalized, mode: 'supabase' };
+    }
+    return {
+      ok: false,
+      emails: normalized,
+      mode: 'local',
+      error: `Guardado en caché local (ejecute schema.sql en Supabase para sincronizar app_config: ${error.message})`,
+    };
+  }
+
+  return { ok: true, emails: normalized, mode: 'local' };
+}
+
+// ============================================================================
 // 3. COMPRESIÓN HTML5 CANVAS Y SUBIDA A SUPABASE STORAGE ('ticket-evidencias')
 // ============================================================================
 
@@ -724,7 +912,18 @@ export async function fetchTicketsTI(): Promise<{
 export async function createTicketTI(
   input: NuevoTicketInput
 ): Promise<{ ticket: TicketTI; mode: 'supabase' | 'local' }> {
-  const tipoSolicitud = input.tipo_solicitud || 'Soporte Técnico / TI';
+  const tipoSolicitud =
+    input.tipo_solicitud === 'Consultas sobre Odoo'
+      ? 'Consultas sobre Odoo'
+      : 'Soporte Técnico / TI';
+
+  const categoriaFinal =
+    tipoSolicitud === 'Consultas sobre Odoo'
+      ? formatOdooCategory(input.categoria)
+      : (input.categoria || '').trim() || 'Odoo ERP / TPV Tiendas';
+
+  const estadoFinal = input.estado || 'Bandeja de Entrada';
+  const asignadoFinal = normalizeAsignadoA(input.asignado_a || DEFAULT_ASIGNADO);
   const imagenesUrls = Array.isArray(input.imagenes_urls) ? input.imagenes_urls : [];
   const respuestasExtra =
     input.respuestas_extra && typeof input.respuestas_extra === 'object'
@@ -735,13 +934,13 @@ export async function createTicketTI(
     tipo_solicitud: tipoSolicitud,
     solicitante_nombre: input.solicitante_nombre.trim(),
     departamento_tienda: input.departamento_tienda.trim(),
-    categoria: input.categoria,
+    categoria: categoriaFinal,
     titulo: input.titulo.trim(),
     descripcion: (input.descripcion || '').trim(),
     impacto: input.impacto,
     urgencia: input.urgencia,
-    estado: input.estado || 'Bandeja de Entrada',
-    asignado_a: normalizeAsignadoA(input.asignado_a || DEFAULT_ASIGNADO),
+    estado: estadoFinal,
+    asignado_a: asignadoFinal,
     nota_publica: input.nota_publica ?? '',
     notas_tecnicas: input.notas_tecnicas ?? '',
     imagenes_urls: imagenesUrls,
@@ -756,12 +955,10 @@ export async function createTicketTI(
       .single();
 
     if (!error && data) {
-      const created: TicketTI = {
+      const created: TicketTI = normalizeSingleTicket({
         ...(data as TicketTI),
-        tipo_solicitud: data.tipo_solicitud || tipoSolicitud,
-        asignado_a: normalizeAsignadoA(data.asignado_a),
-        nota_publica: data.nota_publica ?? '',
-        score_prioridad: data.score_prioridad ?? data.impacto * data.urgencia,
+        tipo_solicitud: tipoSolicitud,
+        categoria: categoriaFinal,
         imagenes_urls: Array.isArray(data.imagenes_urls)
           ? data.imagenes_urls
           : imagenesUrls,
@@ -769,48 +966,97 @@ export async function createTicketTI(
           data.respuestas_extra && typeof data.respuestas_extra === 'object'
             ? data.respuestas_extra
             : respuestasExtra,
-      };
-      void sendTelegramTicketNotification(created);
+      });
+      void sendEmailTicketNotification(created);
       return { ticket: created, mode: 'supabase' };
     }
 
     if (error) {
+      console.error('[Supabase Insert Error - Intento 1 (fullPayload)]:', error);
+
+      // Intento 2: Tabla sin las columnas opcionales nuevas (tipo_solicitud, nota_publica, imagenes_urls, respuestas_extra)
       const legacyPayload = {
         solicitante_nombre: fullPayload.solicitante_nombre,
         departamento_tienda: fullPayload.departamento_tienda,
-        categoria: fullPayload.categoria,
+        categoria: categoriaFinal,
         titulo: fullPayload.titulo,
         descripcion: fullPayload.descripcion,
         impacto: fullPayload.impacto,
         urgencia: fullPayload.urgencia,
-        estado: fullPayload.estado,
+        estado: 'Bandeja de Entrada',
         asignado_a: fullPayload.asignado_a,
         notas_tecnicas: fullPayload.notas_tecnicas,
       };
 
-      const retry = await supabase
+      const retry1 = await supabase
         .from('tickets_ti')
         .insert([legacyPayload])
         .select('*')
         .single();
 
-      if (!retry.error && retry.data) {
-        const created: TicketTI = {
-          ...(retry.data as TicketTI),
+      if (!retry1.error && retry1.data) {
+        const created: TicketTI = normalizeSingleTicket({
+          ...(retry1.data as TicketTI),
           tipo_solicitud: tipoSolicitud,
-          asignado_a: normalizeAsignadoA(retry.data.asignado_a),
-          nota_publica: '',
-          score_prioridad:
-            retry.data.score_prioridad ?? retry.data.impacto * retry.data.urgencia,
+          categoria: categoriaFinal,
           imagenes_urls: imagenesUrls,
           respuestas_extra: respuestasExtra,
-        };
-        void sendTelegramTicketNotification(created);
+        });
+        void sendEmailTicketNotification(created);
         return { ticket: created, mode: 'supabase' };
       }
-    }
 
-    console.warn('Fallo inserción en Supabase, guardando en almacenamiento local:', error?.message);
+      if (retry1.error) {
+        console.error('[Supabase Insert Error - Intento 2 (legacyPayload)]:', retry1.error);
+
+        // Intento 3: Si la BD en Supabase aún tiene el CHECK constraint antiguo en categoria o asignado_a
+        const constraintSafePayload = {
+          solicitante_nombre: fullPayload.solicitante_nombre,
+          departamento_tienda: fullPayload.departamento_tienda,
+          categoria:
+            tipoSolicitud === 'Consultas sobre Odoo'
+              ? 'Odoo ERP / TPV Tiendas'
+              : 'Odoo ERP / TPV Tiendas',
+          titulo:
+            tipoSolicitud === 'Consultas sobre Odoo'
+              ? `[${categoriaFinal}] ${fullPayload.titulo}`
+              : fullPayload.titulo,
+          descripcion: fullPayload.descripcion,
+          impacto: fullPayload.impacto,
+          urgencia: fullPayload.urgencia,
+          estado: 'Bandeja de Entrada',
+          asignado_a: 'Luis Lugo',
+          notas_tecnicas: fullPayload.notas_tecnicas,
+        };
+
+        const retry2 = await supabase
+          .from('tickets_ti')
+          .insert([constraintSafePayload])
+          .select('*')
+          .single();
+
+        if (!retry2.error && retry2.data) {
+          const created: TicketTI = normalizeSingleTicket({
+            ...(retry2.data as TicketTI),
+            tipo_solicitud: tipoSolicitud,
+            categoria: categoriaFinal,
+            asignado_a: asignadoFinal,
+            imagenes_urls: imagenesUrls,
+            respuestas_extra: respuestasExtra,
+          });
+          void sendEmailTicketNotification(created);
+          return { ticket: created, mode: 'supabase' };
+        }
+
+        const fatalErr = retry2.error || retry1.error || error;
+        console.error('[Supabase Insert Error Fatal]:', fatalErr);
+        throw new Error(
+          `Error de Supabase al guardar el requerimiento: ${fatalErr.message}${
+            fatalErr.details ? ` (${fatalErr.details})` : ''
+          }`
+        );
+      }
+    }
   }
 
   const current = getLocalTickets();
@@ -828,17 +1074,17 @@ export async function createTicketTI(
     tipo_solicitud: tipoSolicitud,
     solicitante_nombre: fullPayload.solicitante_nombre,
     departamento_tienda: fullPayload.departamento_tienda,
-    categoria: fullPayload.categoria,
+    categoria: categoriaFinal,
     titulo: fullPayload.titulo,
     descripcion: fullPayload.descripcion,
     impacto: fullPayload.impacto,
     urgencia: fullPayload.urgencia,
     score_prioridad: fullPayload.impacto * fullPayload.urgencia,
-    estado: fullPayload.estado,
+    estado: 'Bandeja de Entrada',
     asignado_a: fullPayload.asignado_a,
     nota_publica: fullPayload.nota_publica,
     notas_tecnicas: fullPayload.notas_tecnicas,
-    fecha_resolucion: fullPayload.estado === 'Resuelto' ? nowIso : null,
+    fecha_resolucion: null,
     imagenes_urls: imagenesUrls,
     respuestas_extra: respuestasExtra,
   };
@@ -846,7 +1092,7 @@ export async function createTicketTI(
   const updated = [newTicket, ...current];
   saveLocalTickets(updated, newTicket);
 
-  void sendTelegramTicketNotification(newTicket);
+  void sendEmailTicketNotification(newTicket);
 
   return { ticket: newTicket, mode: 'local' };
 }
@@ -993,7 +1239,8 @@ export function subscribeToTicketsTI(
       }
       if (
         (event.data?.type === 'PIN_UPDATED' ||
-          event.data?.type === 'FORM_SCHEMA_UPDATED') &&
+          event.data?.type === 'FORM_SCHEMA_UPDATED' ||
+          event.data?.type === 'NOTIFICATION_EMAILS_UPDATED') &&
         onConfigUpdate
       ) {
         onConfigUpdate();
@@ -1012,7 +1259,9 @@ export function subscribeToTicketsTI(
       onUpdate();
     }
     if (
-      (e.key === LOCAL_PIN_STORAGE_KEY || e.key === LOCAL_FORM_SCHEMA_KEY) &&
+      (e.key === LOCAL_PIN_STORAGE_KEY ||
+        e.key === LOCAL_FORM_SCHEMA_KEY ||
+        e.key === LOCAL_NOTIFICATION_EMAILS_KEY) &&
       onConfigUpdate
     ) {
       onConfigUpdate();

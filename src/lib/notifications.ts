@@ -1,304 +1,229 @@
-import { formatCodigoTicket, TicketTI } from '../types/tickets';
+import { formatCodigoTicket, getPrioridadMeta, TicketTI } from '../types/tickets';
+import {
+  DEFAULT_NOTIFICATION_EMAILS,
+  fetchNotificationEmailsFromSupabase,
+} from './supabase';
 
-const TELEGRAM_TOKEN_STORAGE_KEY = 'ferco_ti_telegram_bot_token';
-const TELEGRAM_CHAT_ID_STORAGE_KEY = 'ferco_ti_telegram_chat_id';
-const TELEGRAM_ENABLED_STORAGE_KEY = 'ferco_ti_telegram_enabled';
-const COMANDO_URL = 'https://ferco-ti-hub.netlify.app/comando';
+const EMAILJS_ENDPOINT = 'https://api.emailjs.com/api/v1.0/email/send';
 
-export interface TelegramConfig {
-  botToken: string;
-  chatId: string;
-  enabled: boolean;
+export interface EmailDispatchSummary {
+  ok: boolean;
+  partial: boolean;
+  sentCount: number;
+  totalCount: number;
+  sentEmails: string[];
+  failedEmails: string[];
+  error?: string;
 }
 
-export function getTelegramBotToken(): string {
-  try {
-    const stored = localStorage.getItem(TELEGRAM_TOKEN_STORAGE_KEY);
-    if (stored && stored.trim().length > 0) {
-      return stored.trim();
-    }
-  } catch {
-    // Ignorar error de acceso a localStorage
-  }
-  const envToken = import.meta.env.VITE_TELEGRAM_BOT_TOKEN as string | undefined;
-  if (
-    envToken &&
-    envToken.trim().length > 0 &&
-    !envToken.includes('tu_token_de_botfather_aqui')
-  ) {
-    return envToken.trim();
-  }
-  return '';
+interface EmailJsCredentials {
+  serviceId: string;
+  templateId: string;
+  publicKey: string;
 }
 
-export function getTelegramChatId(): string {
-  try {
-    const stored = localStorage.getItem(TELEGRAM_CHAT_ID_STORAGE_KEY);
-    if (stored && stored.trim().length > 0) {
-      return stored.trim();
-    }
-  } catch {
-    // Ignorar error de acceso a localStorage
-  }
-  const envChat = import.meta.env.VITE_TELEGRAM_CHAT_ID as string | undefined;
-  if (envChat && envChat.trim().length > 0 && envChat.trim() !== '123456789') {
-    return envChat.trim();
-  }
-  return '';
-}
+function getEmailJsCredentials(): EmailJsCredentials {
+  const rawService = import.meta.env.VITE_EMAILJS_SERVICE_ID as string | undefined;
+  const rawTemplate = import.meta.env.VITE_EMAILJS_TEMPLATE_ID as string | undefined;
+  const rawPublicKey = import.meta.env.VITE_EMAILJS_PUBLIC_KEY as string | undefined;
 
-export function isTelegramEnabled(): boolean {
-  try {
-    const val = localStorage.getItem(TELEGRAM_ENABLED_STORAGE_KEY);
-    return val === null ? true : val === 'true';
-  } catch {
-    return true;
-  }
-}
+  const clean = (val: string | undefined, placeholder: string): string => {
+    if (!val) return '';
+    const trimmed = val.trim();
+    if (!trimmed || trimmed === placeholder) return '';
+    return trimmed;
+  };
 
-export function getTelegramConfig(): TelegramConfig {
   return {
-    botToken: getTelegramBotToken(),
-    chatId: getTelegramChatId(),
-    enabled: isTelegramEnabled(),
+    serviceId: clean(rawService, 'tu_service_id_emailjs'),
+    templateId: clean(rawTemplate, 'tu_template_id_emailjs'),
+    publicKey: clean(rawPublicKey, 'tu_public_key_emailjs'),
   };
 }
 
-export function saveTelegramConfig(config: {
-  botToken: string;
-  chatId: string;
-  enabled?: boolean;
-}): TelegramConfig {
-  const cleanToken = config.botToken.trim();
-  const cleanChatId = config.chatId.trim();
-  const cleanEnabled = config.enabled ?? isTelegramEnabled();
+export function isEmailJsConfigured(): boolean {
+  const { serviceId, templateId, publicKey } = getEmailJsCredentials();
+  return Boolean(serviceId && templateId && publicKey);
+}
 
-  try {
-    localStorage.setItem(TELEGRAM_TOKEN_STORAGE_KEY, cleanToken);
-    localStorage.setItem(TELEGRAM_CHAT_ID_STORAGE_KEY, cleanChatId);
-    localStorage.setItem(TELEGRAM_ENABLED_STORAGE_KEY, String(cleanEnabled));
-  } catch {
-    // Ignorar error de localStorage
-  }
+function buildEmailTemplateParams(ticket: TicketTI, toEmail: string) {
+  const score = Number(ticket?.score_prioridad) || 1;
+  const prioridadMeta = getPrioridadMeta(score);
+  const tipoSolicitud =
+    ticket?.tipo_solicitud ||
+    (String(ticket?.categoria || '')
+      .toLowerCase()
+      .startsWith('odoo -')
+      ? 'Consultas sobre Odoo'
+      : 'Soporte Técnico / TI');
+
+  const cantidadImagenes = Array.isArray(ticket?.imagenes_urls)
+    ? ticket.imagenes_urls.length
+    : 0;
 
   return {
-    botToken: cleanToken,
-    chatId: cleanChatId,
-    enabled: cleanEnabled,
+    to_email: toEmail,
+    codigo_ticket: formatCodigoTicket(ticket?.codigo_ticket),
+    tipo_solicitud: tipoSolicitud,
+    prioridad: `Score ${score} (${prioridadMeta.codigoSLA})`,
+    solicitante: ticket?.solicitante_nombre || 'Solicitante',
+    ubicacion: ticket?.departamento_tienda || 'ADMINISTRACIÓN',
+    categoria: ticket?.categoria || 'General',
+    titulo: ticket?.titulo || 'Sin asunto',
+    descripcion: ticket?.descripcion || 'Sin descripción adicional.',
+    cantidad_imagenes: cantidadImagenes,
   };
 }
 
-export function isTelegramConfigured(): boolean {
-  const { botToken, chatId } = getTelegramConfig();
-  return Boolean(botToken && chatId);
-}
+async function postSingleEmailJs(
+  credentials: EmailJsCredentials,
+  ticket: TicketTI,
+  recipientEmail: string
+): Promise<string> {
+  const response = await fetch(EMAILJS_ENDPOINT, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      service_id: credentials.serviceId,
+      template_id: credentials.templateId,
+      user_id: credentials.publicKey,
+      template_params: buildEmailTemplateParams(ticket, recipientEmail),
+    }),
+  });
 
-function escapeHtml(text: string): string {
-  return String(text || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
-
-export function buildTelegramTicketHtml(ticket: TicketTI): string {
-  const headerLine =
-    ticket.score_prioridad >= 6
-      ? '🚨 TICKET CRÍTICO TI/BI'
-      : '📋 NUEVO REQUERIMIENTO TI/BI';
-
-  const nivelTexto =
-    ticket.score_prioridad >= 6
-      ? 'Alta/Crítica'
-      : ticket.score_prioridad >= 3
-      ? 'Media'
-      : 'Baja';
-
-  const lines = [
-    `<b>${headerLine}</b>`,
-    '',
-    `<b>Prioridad:</b> Score ${ticket.score_prioridad} (${nivelTexto})`,
-    ...(ticket.tipo_solicitud
-      ? [`<b>Tipo:</b> ${escapeHtml(ticket.tipo_solicitud)}`]
-      : []),
-    `<b>Solicitante:</b> ${escapeHtml(ticket.solicitante_nombre)}`,
-    `<b>Ubicación:</b> ${escapeHtml(ticket.departamento_tienda)}`,
-    `<b>Categoría:</b> ${escapeHtml(ticket.categoria)}`,
-    `<b>Asunto:</b> ${escapeHtml(ticket.titulo)}`,
-    `<b>Asignado a:</b> ${escapeHtml(ticket.asignado_a)}`,
-  ];
-
-  const imgCount = ticket.imagenes_urls?.length || 0;
-  if (imgCount > 0) {
-    lines.push(
-      `<b>Evidencias adjuntas:</b> 📷 ${imgCount} ${
-        imgCount === 1 ? 'imagen adjunta' : 'imágenes adjuntas'
-      }`
+  const responseText = await response.text();
+  if (!response.ok) {
+    throw new Error(
+      responseText?.trim() || `Error HTTP ${response.status} desde EmailJS`
     );
   }
-
-  return lines.join('\n');
+  return recipientEmail;
 }
 
-/**
- * Envía una notificación instantánea mediante la API de Bots de Telegram cuando se crea un ticket
- */
-export async function sendTelegramTicketNotification(
-  ticket: TicketTI
-): Promise<{ ok: boolean; error?: string }> {
-  const { botToken, chatId, enabled } = getTelegramConfig();
-
-  if (!enabled) {
-    return { ok: false, error: 'Alertas de Telegram desactivadas localmente.' };
+async function resolveActiveRecipients(overrideEmails?: string[]): Promise<string[]> {
+  if (Array.isArray(overrideEmails) && overrideEmails.length > 0) {
+    const cleaned = Array.from(
+      new Set(
+        overrideEmails
+          .map((e) => String(e || '').trim().toLowerCase())
+          .filter((e) => e.includes('@'))
+      )
+    );
+    if (cleaned.length > 0) return cleaned;
   }
-  if (!botToken || !chatId) {
-    return {
-      ok: false,
-      error: 'Falta configurar VITE_TELEGRAM_BOT_TOKEN o VITE_TELEGRAM_CHAT_ID.',
-    };
-  }
-
-  const text = buildTelegramTicketHtml(ticket);
 
   try {
-    const response = await fetch(
-      `https://api.telegram.org/bot${botToken}/sendMessage`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          chat_id: chatId,
-          parse_mode: 'HTML',
-          text,
-          reply_markup: {
-            inline_keyboard: [
-              [
-                {
-                  text: 'Abrir Centro de Comando',
-                  url: COMANDO_URL,
-                },
-              ],
-            ],
-          },
-        }),
-      }
-    );
-
-    const data = (await response.json().catch(() => null)) as {
-      ok?: boolean;
-      description?: string;
-    } | null;
-
-    if (!response.ok || !data?.ok) {
-      return {
-        ok: false,
-        error:
-          data?.description ||
-          `Error HTTP ${response.status} desde la API de Telegram`,
-      };
+    const res = await fetchNotificationEmailsFromSupabase();
+    if (Array.isArray(res.emails) && res.emails.length > 0) {
+      return res.emails;
     }
-
-    return { ok: true };
   } catch (err) {
-    console.warn('No se pudo enviar mensaje a Telegram:', err);
-    return {
-      ok: false,
-      error:
-        err instanceof Error
-          ? err.message
-          : 'Error de red al conectar con api.telegram.org',
-    };
+    console.warn(
+      '[Notificaciones Correo]: Falló lectura de notification_emails en Supabase, usando lista por defecto:',
+      err
+    );
   }
+
+  return [...DEFAULT_NOTIFICATION_EMAILS];
 }
 
 /**
- * Envía un mensaje Push de prueba real a Telegram y valida si la respuesta (`ok: true`) fue exitosa
+ * Envía notificaciones automáticas por Correo Electrónico vía EmailJS a todos los
+ * destinatarios configurados en app_config ('notification_emails') usando Promise.allSettled.
  */
-export async function sendTelegramTestNotification(override?: {
-  botToken?: string;
-  chatId?: string;
-}): Promise<{ ok: boolean; error?: string }> {
-  const botToken = (override?.botToken ?? getTelegramBotToken()).trim();
-  const chatId = (override?.chatId ?? getTelegramChatId()).trim();
+export async function sendEmailTicketNotification(
+  ticket: TicketTI,
+  overrideEmails?: string[]
+): Promise<EmailDispatchSummary> {
+  const recipients = await resolveActiveRecipients(overrideEmails);
+  const credentials = getEmailJsCredentials();
 
-  if (!botToken || !chatId) {
+  if (!credentials.serviceId || !credentials.templateId || !credentials.publicKey) {
+    const missingMsg =
+      'Falta configurar VITE_EMAILJS_SERVICE_ID, VITE_EMAILJS_TEMPLATE_ID o VITE_EMAILJS_PUBLIC_KEY en las variables de entorno.';
+    console.warn(`[EmailJS Omitido]: ${missingMsg}`);
     return {
       ok: false,
-      error: 'Ingrese un Bot Token y un Chat ID válidos antes de enviar la prueba.',
+      partial: false,
+      sentCount: 0,
+      totalCount: recipients.length,
+      sentEmails: [],
+      failedEmails: recipients,
+      error: missingMsg,
     };
   }
 
+  const results = await Promise.allSettled(
+    recipients.map((email) => postSingleEmailJs(credentials, ticket, email))
+  );
+
+  const sentEmails: string[] = [];
+  const failedEmails: string[] = [];
+  let firstErrorMessage: string | undefined;
+
+  results.forEach((res, idx) => {
+    const targetEmail = recipients[idx];
+    if (res.status === 'fulfilled') {
+      sentEmails.push(targetEmail);
+    } else {
+      failedEmails.push(targetEmail);
+      const reasonMsg =
+        res.reason instanceof Error
+          ? res.reason.message
+          : String(res.reason || 'Error desconocido al enviar correo');
+      if (!firstErrorMessage) {
+        firstErrorMessage = reasonMsg;
+      }
+      console.error(`[EmailJS Error -> ${targetEmail}]:`, reasonMsg);
+    }
+  });
+
+  const allSucceeded = sentEmails.length === recipients.length && recipients.length > 0;
+  const partial = sentEmails.length > 0 && failedEmails.length > 0;
+
+  return {
+    ok: allSucceeded,
+    partial,
+    sentCount: sentEmails.length,
+    totalCount: recipients.length,
+    sentEmails,
+    failedEmails,
+    error: firstErrorMessage,
+  };
+}
+
+/**
+ * Dispara un correo electrónico de prueba real mediante EmailJS a los destinatarios activos
+ */
+export async function sendEmailTestNotification(
+  overrideEmails?: string[]
+): Promise<EmailDispatchSummary> {
   const dummyTicket: TicketTI = {
-    id: 'test-telegram-push',
+    id: 'test-emailjs-notification',
     codigo_ticket: 999,
     created_at: new Date().toISOString(),
+    tipo_solicitud: 'Consultas sobre Odoo',
     solicitante_nombre: 'Prueba de Sistema BI/TI',
     departamento_tienda: 'BI/TI | CDP1',
-    categoria: 'Odoo ERP / TPV Tiendas',
-    titulo: `Verificación de alerta Push instantánea (${formatCodigoTicket(999)})`,
-    descripcion: 'Mensaje de prueba enviado desde el Centro de Comando.',
+    categoria: 'Odoo - Punto de Venta / TPV',
+    titulo: `Verificación de Notificación por Correo (${formatCodigoTicket(999)})`,
+    descripcion:
+      'Este es un correo de prueba disparado desde Configurar Formulario en el Hub Operativo TI/BI de Grupo Comercializadora Ferco.',
     impacto: 3,
     urgencia: 3,
     score_prioridad: 9,
     estado: 'Bandeja de Entrada',
     asignado_a: 'Luis Lugo - Analista BI/TI',
+    nota_publica: '',
     notas_tecnicas: '',
     fecha_resolucion: null,
+    imagenes_urls: ['https://ferco-ti-hub.netlify.app/gcf_logo.png'],
+    respuestas_extra: {},
   };
 
-  const text = buildTelegramTicketHtml(dummyTicket);
-
-  try {
-    const response = await fetch(
-      `https://api.telegram.org/bot${botToken}/sendMessage`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          chat_id: chatId,
-          parse_mode: 'HTML',
-          text,
-          reply_markup: {
-            inline_keyboard: [
-              [
-                {
-                  text: 'Abrir Centro de Comando',
-                  url: COMANDO_URL,
-                },
-              ],
-            ],
-          },
-        }),
-      }
-    );
-
-    const data = (await response.json().catch(() => null)) as {
-      ok?: boolean;
-      description?: string;
-    } | null;
-
-    if (!response.ok || data?.ok !== true) {
-      return {
-        ok: false,
-        error:
-          data?.description ||
-          `La API de Telegram devolvió estado HTTP ${response.status}`,
-      };
-    }
-
-    return { ok: true };
-  } catch (err) {
-    return {
-      ok: false,
-      error:
-        err instanceof Error
-          ? err.message
-          : 'No se pudo conectar con api.telegram.org',
-    };
-  }
+  return sendEmailTicketNotification(dummyTicket, overrideEmails);
 }
 
 /**
@@ -368,7 +293,7 @@ export async function requestBrowserNotificationPermission(): Promise<Notificati
  * Lanza una notificación nativa del navegador + beep Web Audio cuando entra un ticket nuevo en tiempo real
  */
 export function triggerBrowserTicketNotification(ticket: TicketTI): void {
-  const isCritical = ticket.score_prioridad >= 6;
+  const isCritical = (Number(ticket?.score_prioridad) || 1) >= 6;
   playAlertBeep(isCritical);
 
   if (typeof window === 'undefined' || !('Notification' in window)) {

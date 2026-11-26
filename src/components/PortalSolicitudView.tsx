@@ -25,10 +25,12 @@ import {
   composeUbicacion,
   DEFAULT_ASIGNADO,
   formatCodigoTicket,
+  formatOdooCategory,
   FormSchemaConfig,
   getPrioridadMeta,
   getSedeMeta,
   IMPACTO_LABELS,
+  MODULOS_ODOO_DEFAULT,
   NivelImpacto,
   NivelUrgencia,
   NuevoTicketInput,
@@ -88,9 +90,14 @@ export const PortalSolicitudView: React.FC<PortalSolicitudViewProps> = ({
   );
   const [busquedaSede, setBusquedaSede] = useState('');
 
+  const rawOdooList =
+    Array.isArray(formSchema.modulos_odoo) && formSchema.modulos_odoo.length > 0
+      ? formSchema.modulos_odoo
+      : MODULOS_ODOO_DEFAULT;
+
   const activeCategoryList =
     tipoSolicitud === 'Consultas sobre Odoo'
-      ? formSchema.modulos_odoo
+      ? rawOdooList.map((m) => formatOdooCategory(m))
       : formSchema.categorias_ti;
 
   const [categoria, setCategoria] = useState<string>(
@@ -116,13 +123,16 @@ export const PortalSolicitudView: React.FC<PortalSolicitudViewProps> = ({
   const [copied, setCopied] = useState(false);
   const [receiptSavedNotice, setReceiptSavedNotice] = useState(false);
 
-  // Al cambiar entre "Soporte Técnico / TI" y "Consultas sobre Odoo", actualizar la primera categoría correspondiente
+  // Al cambiar entre "Soporte Técnico / TI" y "Consultas sobre Odoo", asegurar siempre una categoría válida no vacía
   useEffect(() => {
     const list =
       tipoSolicitud === 'Consultas sobre Odoo'
-        ? formSchema.modulos_odoo
+        ? (formSchema.modulos_odoo?.length
+            ? formSchema.modulos_odoo
+            : MODULOS_ODOO_DEFAULT
+          ).map((m) => formatOdooCategory(m))
         : formSchema.categorias_ti;
-    if (list.length > 0 && !list.includes(categoria)) {
+    if (list.length > 0 && (!categoria || !list.includes(categoria))) {
       setCategoria(list[0]);
     }
   }, [tipoSolicitud, formSchema.modulos_odoo, formSchema.categorias_ti, categoria]);
@@ -248,6 +258,11 @@ export const PortalSolicitudView: React.FC<PortalSolicitudViewProps> = ({
 
     const ubicacionCombinada = composeUbicacion(departamento, sedeComercial);
 
+    const categoriaValida =
+      tipoSolicitud === 'Consultas sobre Odoo'
+        ? formatOdooCategory(categoria || activeCategoryList[0])
+        : (categoria || activeCategoryList[0] || 'Odoo ERP / TPV Tiendas').trim();
+
     // Filtrar respuestasExtra solo de preguntas activas
     const respuestasLimpias: Record<string, string | boolean> = {};
     for (const q of preguntasActivas) {
@@ -263,11 +278,11 @@ export const PortalSolicitudView: React.FC<PortalSolicitudViewProps> = ({
     try {
       const created = await onCreateTicket({
         tipo_solicitud: tipoSolicitud,
-        solicitante_nombre: solicitanteNombre,
+        solicitante_nombre: solicitanteNombre.trim(),
         departamento_tienda: ubicacionCombinada,
-        categoria,
-        titulo,
-        descripcion,
+        categoria: categoriaValida,
+        titulo: titulo.trim(),
+        descripcion: descripcion.trim(),
         impacto,
         urgencia,
         estado: 'Bandeja de Entrada',
@@ -277,10 +292,11 @@ export const PortalSolicitudView: React.FC<PortalSolicitudViewProps> = ({
       });
       setTicketCreado(created);
     } catch (err) {
+      console.error('[Error al enviar formulario en PortalSolicitudView]:', err);
       setErrorMsg(
         err instanceof Error
           ? err.message
-          : 'Error al registrar la solicitud. Intente nuevamente.'
+          : 'Error al registrar la solicitud en Supabase. Intente nuevamente.'
       );
     } finally {
       setIsSubmitting(false);

@@ -12,7 +12,6 @@ import {
   Building2,
   Plus,
   MapPin,
-  Smartphone,
   Image as ImageIcon,
 } from 'lucide-react';
 import {
@@ -34,13 +33,8 @@ import {
   parseUbicacion,
   TicketTI,
 } from '../types/tickets';
-import {
-  isTelegramConfigured,
-  isTelegramEnabled,
-  requestBrowserNotificationPermission,
-} from '../lib/notifications';
+import { requestBrowserNotificationPermission } from '../lib/notifications';
 import { SpecialistBadge } from './BrandSvgElements';
-import { MobileAlertsDialog } from './MobileAlertsDialog';
 import { TicketModalDialog } from './TicketModalDialog';
 
 interface CentroComandoViewProps {
@@ -122,12 +116,7 @@ export const CentroComandoView: React.FC<CentroComandoViewProps> = ({
   const [draggedTicketId, setDraggedTicketId] = useState<string | null>(null);
   const [dragOverCol, setDragOverCol] = useState<EstadoTicket | null>(null);
 
-  // Configuración de Alertas Telegram y permiso Web Notification API
-  const [isAlertsModalOpen, setIsAlertsModalOpen] = useState(false);
-  const [telegramActive, setTelegramActive] = useState<boolean>(
-    () => isTelegramConfigured() && isTelegramEnabled()
-  );
-
+  // Permiso para notificaciones nativas del navegador (Web Notification API)
   useEffect(() => {
     void requestBrowserNotificationPermission();
   }, []);
@@ -361,7 +350,7 @@ export const CentroComandoView: React.FC<CentroComandoViewProps> = ({
         </form>
       </section>
 
-      {/* 2. BARRA DE CONTROL: MODO FOCO + ALERTAS TELEGRAM + WIP + FILTROS (<search>) */}
+      {/* 2. BARRA DE CONTROL: MODO FOCO + WIP + FILTROS (<search>) */}
       <search className="flex flex-col gap-2.5 rounded-md border border-slate-200 bg-white p-3 shadow-xs xl:flex-row xl:items-center xl:justify-between">
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
           {/* Botón Modo Foco / Fuego Hoy */}
@@ -390,25 +379,6 @@ export const CentroComandoView: React.FC<CentroComandoViewProps> = ({
               }`}
             >
               {modoFoco ? 'ON' : 'OFF'}
-            </span>
-          </button>
-
-          {/* Botón Discreto de Alertas Telegram */}
-          <button
-            type="button"
-            onClick={() => setIsAlertsModalOpen(true)}
-            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-sm border border-slate-300 bg-slate-50 px-2.5 text-xs font-semibold text-slate-800 transition hover:border-blue-700 hover:bg-blue-50 hover:text-blue-800 sm:h-8 sm:min-h-0"
-          >
-            <Smartphone className="h-3.5 w-3.5 shrink-0 text-blue-700" aria-hidden="true" />
-            <span>Alertas Telegram</span>
-            <span
-              className={`rounded-sm border px-1.5 py-0.2 font-mono text-[10px] ${
-                telegramActive
-                  ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
-                  : 'border-slate-200 bg-white text-slate-500'
-              }`}
-            >
-              {telegramActive ? 'ACTIVO' : 'CONFIG'}
             </span>
           </button>
 
@@ -692,15 +662,22 @@ export const CentroComandoView: React.FC<CentroComandoViewProps> = ({
                         onClick={() => setSelectedTicket(ticket)}
                         className={`group relative cursor-pointer rounded-sm border border-slate-200 bg-white p-3 shadow-xs transition hover:border-slate-400 sm:p-2.5 ${meta.borderClass}`}
                       >
-                        {/* Fila 1: Código + Badge Score Prioridad */}
-                        <div className="flex items-center justify-between gap-1.5">
-                          <div className="flex items-center gap-1.5">
+                        {/* Fila 1: Código + Etiqueta Tipo (Soporte TI / Consulta Odoo) + Badge Score Prioridad */}
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span className="font-mono text-xs font-bold text-blue-700 group-hover:underline">
                               {formatCodigoTicket(ticket.codigo_ticket)}
                             </span>
-                            {ticket.tipo_solicitud === 'Consultas sobre Odoo' && (
-                              <span className="rounded-sm border border-blue-200 bg-blue-50 px-1.5 py-0.2 text-[9px] font-bold uppercase text-blue-800">
-                                Odoo
+                            {ticket.tipo_solicitud === 'Consultas sobre Odoo' ||
+                            String(ticket.categoria || '')
+                              .toLowerCase()
+                              .startsWith('odoo -') ? (
+                              <span className="rounded-sm border border-blue-300 bg-blue-50 px-1.5 py-0.2 text-[9px] font-bold uppercase text-blue-800">
+                                Consulta Odoo
+                              </span>
+                            ) : (
+                              <span className="rounded-sm border border-slate-300 bg-slate-100 px-1.5 py-0.2 text-[9px] font-bold uppercase text-slate-700">
+                                Soporte TI
                               </span>
                             )}
                             {imgCount > 0 && (
@@ -835,13 +812,6 @@ export const CentroComandoView: React.FC<CentroComandoViewProps> = ({
         onClose={() => setSelectedTicket(null)}
         formSchema={formSchema}
         onUpdateTicket={onUpdateTicket}
-      />
-
-      {/* Modal de Configuración de Alertas Telegram */}
-      <MobileAlertsDialog
-        isOpen={isAlertsModalOpen}
-        onClose={() => setIsAlertsModalOpen(false)}
-        onConfigChanged={(active) => setTelegramActive(active)}
       />
     </div>
   );

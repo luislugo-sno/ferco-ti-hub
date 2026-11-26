@@ -102,15 +102,23 @@ export const CATEGORIAS_TICKET: string[] = [
 ];
 
 export const MODULOS_ODOO_DEFAULT: string[] = [
-  'Punto de Venta / TPV',
-  'Inventario',
-  'Ventas / Facturación',
-  'Compras',
-  'Contabilidad',
-  'Permisos / Usuarios',
-  'Reportes',
-  'Otro',
+  'Odoo - Punto de Venta / TPV',
+  'Odoo - Inventario',
+  'Odoo - Ventas / Facturación',
+  'Odoo - Compras',
+  'Odoo - Contabilidad',
+  'Odoo - Permisos / Usuarios',
+  'Odoo - Reportes',
+  'Odoo - Otro',
 ];
+
+export function formatOdooCategory(cat?: string | null): string {
+  const clean = typeof cat === 'string' && cat.trim() ? cat.trim() : 'Punto de Venta / TPV';
+  if (clean.toLowerCase().startsWith('odoo')) {
+    return clean;
+  }
+  return `Odoo - ${clean}`;
+}
 
 export const ESTADOS_TICKET: EstadoTicket[] = [
   'Bandeja de Entrada',
